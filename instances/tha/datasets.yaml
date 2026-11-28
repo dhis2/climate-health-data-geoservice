@@ -31,14 +31,8 @@ rasters:
 derived:
   - era5land_relative_humidity_monthly
 
-# The Chap CSV scripts/chap.py builds over start..end. Every column is at `period`, or a single
-# static period (population's year) copied to every one; a finer dataset gets a derived one above.
+# The Chap CSV of each disease, made by its workflow chap_<disease> (plugins/workflows/), which
+# names the covariates and saves the CSV, over start..end unless the entry gives its own. Every
+# dataset it reads must be listed above, at monthly resolution (a finer one gets a derived one).
 chap:
-  period: month
-  boundaries: natural_earth_admin1
-  columns:
-    rainfall:               {dataset: era5land_precipitation_monthly, spatial: mean}
-    mean_temperature:       {dataset: era5land_temperature_monthly, spatial: mean}
-    mean_relative_humidity: {dataset: era5land_relative_humidity_monthly, spatial: mean}
-    population:             {dataset: worldpop_population_global2_100m, spatial: sum}
-    disease_cases:          {table: opendengue_admin1, value: dengue_total}
+  dengue: {}

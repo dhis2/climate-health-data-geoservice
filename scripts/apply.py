@@ -4,10 +4,11 @@
     uv run python scripts/apply.py --all                        # every instance with a datasets.yaml
     uv run python scripts/apply.py lao --plan                   # print the work, change nothing
     uv run python scripts/apply.py lao --only era5land_temperature_monthly
-    uv run python scripts/apply.py lao --only chap              # just the Chap CSV
+    uv run python scripts/apply.py lao --only chap              # just the Chap CSVs
+    uv run python scripts/apply.py lao --only chap_dengue       # just one disease's
     uv run python scripts/apply.py lao --skip-chap              # just the datasets
     uv run python scripts/apply.py lao --url http://127.0.0.1:8011
-    uv run python scripts/apply.py lao --out ../chap-exports    # CSV into ../chap-exports/lao/
+    uv run python scripts/apply.py lao --out ../chap-exports    # CSVs into ../chap-exports/lao/
 
 Everything goes through the instance server's HTTP API; nothing here imports Open Geo Service.
 Without --url, a server is started for the instance on a free port and stopped afterwards, so no
@@ -22,9 +23,13 @@ What the server already holds is skipped, so applying twice does nothing the sec
   4. derived   unless published: an openEO batch job calling the recipe's workflow, read from
                /data-sources/{id} `produced_by`, over its input's coverage. The server creates no derived
                dataset by itself; once one exists, it refreshes it after each update of its input.
-  5. chap      an openEO batch job running the graph generated from the `chap:` block; the CSV,
-               the graph, the boundaries as GeoJSON and provenance.json go to the instance's
-               exports/ folder (gitignored), or <out>/<instance>/.
+  5. chap      for each disease under `chap:`, an openEO batch job calling its workflow
+               chap_<disease> (plugins/workflows/), which names the covariates and saves the CSV,
+               over the file's start..end (or the disease's own); any other key of the entry is
+               passed as an argument, `name` excepted. First every dataset the workflow reads is
+               checked to be published. chap_<disease>_<ISO3>_admin1_monthly .csv, .graph.json,
+               .geojson (boundaries) and .provenance.json go to the instance's exports/ folder
+               (gitignored), or <out>/<instance>/.
 
 Each step is a job: posted with `Prefer: respond-async` (or as an openEO batch job), then polled.
 If the server stops answering, the script waits for it, restarting it when it is its own; if the
@@ -67,10 +72,9 @@ OPENEO_DONE = {"finished": True, "error": False, "canceled": False}
 # Characters of an ISO date that name a period of each type, to compare a window with a coverage.
 DATE_CHARS = {"daily": 10, "monthly": 7, "yearly": 4}
 
-# The period a dataset's `period_type` names, and how they order from fine to coarse.
-PERIOD_OF = {"daily": "day", "weekly": "week", "dekadal": "dekad", "monthly": "month", "yearly": "year"}
-ORDER = ["day", "week", "dekad", "month", "year"]
-ADJECTIVE = {"day": "daily", "week": "weekly", "month": "monthly", "year": "yearly"}
+# Processes whose argument names a dataset the graph reads, to check and record a workflow's inputs.
+DATASET_ARGUMENT = {"load_collection": "id", "aggregate_by_features": "dataset_id", "load_table": "id", "load_features": "id"}
+CHAP_NAME = "chap_{disease}_{iso3}_admin1_monthly"  # each disease's files; a `name:` overrides it
 
 
 # --- the server -------------------------------------------------------------------------------
@@ -84,6 +88,7 @@ class Server:
         self.own = url is None
         self.process: subprocess.Popen | None = None
         self.port: int | None = None
+        self.workflow_ids: set[str] | None = None
         self.url = url.rstrip("/") if url else self._start()
         self.http = httpx.Client(base_url=self.url, timeout=120)
 
@@ -390,9 +395,60 @@ def plan(spec: dict[str, Any], server: Server, only: set[str], refresh: bool, sk
                 action = f"create with workflow {recipe['workflow']} over {input_id}'s coverage"
                 steps.append(Step("derived", dataset_id, action, True, extra={"recipe": recipe, "input": input_id}))
 
-    if spec.get("chap") and not skip_chap and (not only or "chap" in only):
-        steps.append(Step("chap", "chap", f"export the Chap CSV over {spec['start']}..{spec['end']}", True))
+    for disease, entry in (spec.get("chap") or {}).items():
+        workflow = f"chap_{disease}"
+        if skip_chap or (only and "chap" not in only and workflow not in only):
+            continue
+        entry = dict(entry or {})
+        start, end = str(entry.pop("start", spec["start"])), str(entry.pop("end", spec["end"]))
+        name = entry.pop("name", None)
+        definition = _workflow(server, workflow)
+        arguments = {"temporal_extent": [start, end], **entry}
+        inputs = workflow_inputs(server, definition, arguments)
+        missing = [i for i in inputs if i not in published]
+        action = f"run {workflow} over {start}..{end}" + (f"; not published yet: {', '.join(missing)}" if missing else "")
+        extra = {"disease": disease, "workflow": workflow, "arguments": arguments, "name": name}
+        steps.append(Step("chap", workflow, action, True, start, end, extra=extra))
     return steps
+
+
+def _workflow(server: Server, workflow_id: str) -> dict[str, Any]:
+    response = server.http.get(f"/process_graphs/{workflow_id}")
+    if response.status_code == 404:
+        raise ValueError(f"workflow '{workflow_id}' is not on the server: add plugins/workflows/{workflow_id}.json and restart it")
+    _raise(response)
+    return response.json()
+
+
+def workflow_inputs(server: Server, definition: dict[str, Any], arguments: dict[str, Any]) -> list[str]:
+    """Every dataset a workflow reads, following the workflows it calls, in graph order.
+
+    A dataset argument is a literal id, or a parameter filled from *arguments* or its default.
+    """
+    values = {p["name"]: p.get("default") for p in definition.get("parameters") or []}
+    values.update(arguments)
+
+    def resolve(value: Any) -> Any:
+        return values.get(value["from_parameter"]) if isinstance(value, dict) and "from_parameter" in value else value
+
+    found: list[str] = []
+    for node in definition["process_graph"].values():
+        process_id, args = node["process_id"], node.get("arguments") or {}
+        if process_id in DATASET_ARGUMENT:  # aggregate_by_features is a core workflow, read here as one input
+            nested_ids = [resolve(args.get(DATASET_ARGUMENT[process_id]))]
+        elif _is_workflow(server, process_id):
+            nested = {key: resolve(value) for key, value in args.items()}
+            nested_ids = workflow_inputs(server, _workflow(server, process_id), nested)
+        else:
+            continue
+        found += [d for d in nested_ids if isinstance(d, str) and d not in found]
+    return found
+
+
+def _is_workflow(server: Server, process_id: str) -> bool:
+    if server.workflow_ids is None:
+        server.workflow_ids = {p["id"] for p in _items(server.get("/process_graphs"))}
+    return process_id in server.workflow_ids
 
 
 # --- the steps --------------------------------------------------------------------------------
@@ -414,7 +470,7 @@ def run_step(step: Step, server: Server, label: str, ctx: dict[str, Any]) -> Non
     elif step.kind == "derived":
         create_derived(server, tag, step)
     elif step.kind == "chap":
-        export_chap(server, tag, ctx)
+        export_chap(server, tag, ctx, step)
     else:
         raise ValueError(step.kind)
 
@@ -447,120 +503,64 @@ def create_derived(server: Server, tag: str, step: Step) -> None:
 # --- the Chap CSV -----------------------------------------------------------------------------
 
 
-def build_graph(chap: dict[str, Any], start: str, end: str, datasets: dict[str, dict[str, Any]]) -> tuple[dict, dict]:
-    """The process graph for one Chap CSV, and the save options it ends with.
+def export_chap(server: Server, tag: str, ctx: dict[str, Any], step: Step) -> None:
+    """Run the disease's workflow (plugins/workflows/chap_<disease>.json) and write its CSV.
 
-    *datasets* is the server's /datasets listing by id, which says each input's period type,
-    variable and coverage. Each column's dataset must be at `chap.period`, or hold a single static
-    period (population's year), which is copied to every period.
+    The workflow names its covariates and saves the CHAPCSV itself; this checks its inputs are
+    published, runs it as an openEO batch job, and writes the CSV with what made it.
     """
-    period = chap["period"]
-    if period not in ADJECTIVE:
-        raise ValueError(f"chap.period must be one of {list(ADJECTIVE)}, got {period!r}")
-    graph: dict[str, Any] = {"bounds": {"process_id": "load_features", "arguments": {"id": chap["boundaries"]}}}
-    labels: dict[str, str] = {}
-    nodes: list[str] = []
-    like: str | None = None
-    static: list[tuple[str, str]] = []
-    tables: list[tuple[str, dict[str, Any]]] = []
-
-    for column, spec in chap["columns"].items():
-        if "table" in spec:
-            tables.append((column, spec))
-            continue
-        dataset_id = spec["dataset"]
-        info = datasets.get(dataset_id)
-        if info is None:
-            raise ValueError(f"column {column}: dataset '{dataset_id}' is not published on this instance")
-        own = PERIOD_OF.get(str(info.get("period_type")))
-        temporal = (info.get("extent") or {}).get("temporal") or {}
-        single = temporal.get("start") is not None and temporal.get("start") == temporal.get("end")
-        if own is None:
-            raise ValueError(f"column {column}: '{dataset_id}' has no known period type ({info.get('period_type')})")
-        if ORDER.index(own) < ORDER.index(period):
-            raise ValueError(
-                f"column {column}: '{dataset_id}' is {info['period_type']}, finer than {period}; "
-                "declare a derived dataset for it (plugins/rasters/derived.yaml) and use that"
-            )
-        if own != period and not single:
-            raise ValueError(
-                f"column {column}: '{dataset_id}' is {info['period_type']} with several periods; only a single "
-                f"static period can be copied to every {period}"
-            )
-        node = f"{column}_load"
-        arguments: dict[str, Any] = {"id": dataset_id}
-        if own == period:
-            arguments["temporal_extent"] = [start, end]
-        graph[node] = {"process_id": "load_collection", "arguments": arguments}
-        graph[f"{column}_agg"] = {
-            "process_id": "aggregate_spatial_weighted",
-            "arguments": {"data": {"from_node": node}, "geometries": {"from_node": "bounds"}, "reducer": spec["spatial"]},
-        }
-        _label(labels, str(info.get("variable") or dataset_id), column)
-        if own == period:
-            nodes.append(f"{column}_agg")
-            like = like or f"{column}_agg"
-        else:
-            static.append((column, f"{column}_agg"))
-
-    if like is None:
-        raise ValueError(f"chap: at least one column must be a dataset at the {period} period")
-    for column, agg in static:
-        graph[f"{column}_{period}"] = {
-            "process_id": "resample_cube_temporal",
-            "arguments": {"data": {"from_node": agg}, "target": {"from_node": like}},
-        }
-        nodes.append(f"{column}_{period}")
-    for column, spec in tables:
-        graph[f"{column}_table"] = {
-            "process_id": "load_table",
-            "arguments": {"id": spec["table"], "value": spec["value"], "like": {"from_node": like}},
-        }
-        _label(labels, spec["value"], column)
-        nodes.append(f"{column}_table")
-
-    merged = nodes[0]
-    for index, node in enumerate(nodes[1:], start=1):
-        graph[f"merge_{index}"] = {
-            "process_id": "merge_cubes",
-            "arguments": {"cube1": {"from_node": merged}, "cube2": {"from_node": node}},
-        }
-        merged = f"merge_{index}"
-    options = {"location_field": "feature_id", "period_type": period, "cube_labels": labels}
-    graph["save"] = {
-        "process_id": "save_result",
-        "arguments": {"data": {"from_node": merged}, "format": "CHAPCSV", "options": options},
-        "result": True,
-    }
-    return graph, options
-
-
-def _label(labels: dict[str, str], variable: str, column: str) -> None:
-    if variable in labels:
-        raise ValueError(f"columns {labels[variable]} and {column} both have variable '{variable}'; merge_cubes needs distinct ones")
-    labels[variable] = column
-
-
-def export_chap(server: Server, tag: str, ctx: dict[str, Any]) -> None:
     instance, spec, config, out_root = ctx["instance"], ctx["spec"], ctx["config"], ctx["out_root"]
-    chap = spec["chap"]
+    disease, workflow, arguments = step.extra["disease"], step.extra["workflow"], step.extra["arguments"]
     iso3 = str(config["extent"]["country_code"]).upper()
-    start, end = str(spec["start"]), str(spec["end"])
     datasets = {d["dataset_id"]: d for d in _items(server.get("/datasets"))}
-    graph, _ = build_graph(chap, start, end, datasets)
-    job_id = openeo_job(server, tag, f"Chap CSV {iso3} {start}..{end}", graph)
+    definition = _workflow(server, workflow)
+    inputs = workflow_inputs(server, definition, arguments)
+    missing = [i for i in inputs if i not in datasets]
+    if missing:
+        raise ValueError(f"{workflow} reads datasets not published here: {', '.join(missing)}; list them in datasets.yaml")
+
+    graph = {"chap": {"process_id": workflow, "arguments": arguments, "result": True}}
+    job_id = openeo_job(server, tag, f"{workflow} {iso3} {step.start}..{step.end}", graph)
     csv = download_result(server, job_id)
 
     out = out_root / instance.name if out_root is not None else instance / "exports"
     out.mkdir(parents=True, exist_ok=True)
-    name = chap.get("name", "chap_{iso3}_admin1_{adjective}").format(iso3=iso3, adjective=ADJECTIVE[chap["period"]])
+    name = (step.extra.get("name") or CHAP_NAME).format(disease=disease, iso3=iso3)
     (out / f"{name}.csv").write_bytes(csv.content)
     (out / f"{name}.graph.json").write_text(json.dumps({"process_graph": graph}, indent=2), encoding="utf-8")
-    _write_boundaries(server, chap["boundaries"], out / f"{name}.geojson")
-    provenance = _provenance(instance, spec, config, datasets, chap, job_id, server)
+    boundaries = [i for i in inputs if datasets[i].get("itemType") == "feature"]
+    if len(boundaries) == 1:  # the rows' locations, written beside the CSV
+        _write_boundaries(server, boundaries[0], out / f"{name}.geojson")
+    provenance = {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "instance": instance.relative_to(INSTANCES).as_posix(),
+        "repo": _git(),
+        "locked": _locked(),
+        "geoservice_yaml": config,
+        "chap": {disease: spec["chap"][disease]},
+        "graph": graph,
+        "workflows": _workflow_definitions(server, definition),
+        "job_id": job_id,
+        "inputs": {
+            dataset_id: {key: datasets[dataset_id].get(key) for key in INPUT_FIELDS} for dataset_id in inputs
+        },
+    }
     (out / f"{name}.provenance.json").write_text(json.dumps(provenance, indent=2, default=str), encoding="utf-8")
     rows = csv.text.count("\n") - 1
     print(f"{tag}: {rows} rows -> {out / (name + '.csv')}", flush=True)
+
+
+INPUT_FIELDS = ("dataset_name", "source_dataset_id", "itemType", "variable", "units", "period_type", "extent", "last_updated", "publication", "source", "license")
+
+
+def _workflow_definitions(server: Server, definition: dict[str, Any]) -> dict[str, Any]:
+    """The workflow as the server serves it, and every workflow it calls, by id."""
+    found = {definition["id"]: definition}
+    for node in definition["process_graph"].values():
+        process_id = node["process_id"]
+        if process_id not in found and _is_workflow(server, process_id):
+            found.update(_workflow_definitions(server, _workflow(server, process_id)))
+    return found
 
 
 def _write_boundaries(server: Server, collection: str, target: Path) -> None:
@@ -569,38 +569,6 @@ def _write_boundaries(server: Server, collection: str, target: Path) -> None:
     data = server.http.get(f"/features/{collection}/data.parquet")
     _raise(data)
     gpd.read_parquet(io.BytesIO(data.content)).to_crs(4326).to_file(target, driver="GeoJSON")
-
-
-def _provenance(
-    instance: Path,
-    spec: dict[str, Any],
-    config: dict[str, Any],
-    datasets: dict[str, dict[str, Any]],
-    chap: dict[str, Any],
-    job_id: str,
-    server: Server,
-) -> dict[str, Any]:
-    used = [c.get("dataset") or c.get("table") for c in chap["columns"].values()] + [chap["boundaries"]]
-    inputs = {}
-    for dataset_id in used:
-        info = datasets.get(dataset_id, {})
-        inputs[dataset_id] = {
-            key: info.get(key)
-            for key in ("dataset_name", "source_dataset_id", "variable", "units", "period_type", "extent", "last_updated", "publication", "source", "license")
-        }
-    if chap["boundaries"] not in datasets:
-        inputs[chap["boundaries"]] = server.get(f"/features/{chap['boundaries']}")
-    return {
-        "generated_at": datetime.now(UTC).isoformat(),
-        "instance": instance.relative_to(INSTANCES).as_posix(),
-        "repo": _git(),
-        "locked": _locked(),
-        "geoservice_yaml": config,
-        "window": {"start": spec["start"], "end": spec["end"]},
-        "chap": chap,
-        "job_id": job_id,
-        "inputs": inputs,
-    }
 
 
 def _git() -> dict[str, Any]:

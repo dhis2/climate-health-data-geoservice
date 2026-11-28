@@ -19,7 +19,7 @@ plugins/                    # shared by every instance; add rasters/, processes/
 instances/
   <iso3>/                   # e.g. lao
     geoservice.yaml         # id, extent (bbox + country_code), data_dir, plugins_dir
-    datasets.yaml           # its datasets and Chap CSV, for scripts/apply.py
+    datasets.yaml           # its datasets and diseases, for scripts/apply.py
     data/                   # this instance's stores (gitignored)
     exports/                # its Chap CSV, boundaries and provenance (gitignored)
 scripts/apply.py            # brings an instance to its datasets.yaml over the HTTP API
@@ -71,8 +71,13 @@ uv run python scripts/apply.py lao --plan                         # what would r
 uv run python scripts/apply.py lao                                # starts its own server on a free port
 uv run python scripts/apply.py lao --url http://127.0.0.1:8011    # or uses a running one
 uv run python scripts/apply.py --all --skip-chap                  # every instance, datasets only
-uv run python scripts/apply.py lao --only chap                    # just the Chap CSV
+uv run python scripts/apply.py lao --only chap                    # just the Chap CSVs
 ```
+
+Each disease's Chap CSV is defined once, as the workflow `plugins/workflows/chap_<disease>.json`
+(e.g. `chap_dengue`), which picks that disease's covariates and saves the CSV. A country makes it
+by listing the disease in its `datasets.yaml` (`chap: {dengue: {}}`), and gets
+`exports/chap_dengue_<ISO3>_admin1_monthly.csv` with its boundaries and provenance.
 
 Applying twice does nothing the second time. A crashed or interrupted run is resumed by running
 it again: the server keeps what it stored and fetches only what is missing.

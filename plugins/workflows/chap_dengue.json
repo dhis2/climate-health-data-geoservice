@@ -1,0 +1,124 @@
+{
+  "id": "chap_dengue",
+  "summary": "Chap CSV for dengue: monthly dengue cases with their climate and population covariates per boundary unit",
+  "description": "Builds the Chap dataset for dengue on one instance: one row per boundary unit and month over temporal_extent, with columns rainfall (monthly total, mm), mean_temperature (degC), mean_relative_humidity (%), population (people, one year copied to every month) and disease_cases (OpenDengue). Each covariate is aggregated over the boundary units, area-weighted, with core's aggregate_by_features; disease cases come from the opendengue_admin1 table, joined by feature id (load_table, plugins/processes/). Every dataset must exist at monthly resolution on the instance (relative humidity is the derived era5land_relative_humidity_monthly). The columns are merged in one step (merge_cubes_list, plugins/processes/) and saved as CHAPCSV, with location = feature id and periods as YYYYMM. Another disease gets its own workflow, chap_<disease>, with the covariates relevant to it.",
+  "parameters": [
+    {
+      "name": "temporal_extent",
+      "description": "The months to cover, as [start, end] ISO-8601 dates, e.g. [\"1998-01-01\", \"2010-12-31\"].",
+      "schema": {
+        "type": "array",
+        "subtype": "temporal-interval"
+      }
+    },
+    {
+      "name": "boundaries",
+      "description": "Feature collection whose units are the rows' locations; its feature ids must be the ones the OpenDengue table is keyed by.",
+      "schema": {
+        "type": "string"
+      },
+      "default": "natural_earth_admin1",
+      "optional": true
+    },
+    {
+      "name": "population_extent",
+      "description": "The single year of population copied to every month, as [start, end] ISO-8601 dates within that year.",
+      "schema": {
+        "type": "array",
+        "subtype": "temporal-interval"
+      },
+      "default": ["2020-01-01", "2020-12-31"],
+      "optional": true
+    }
+  ],
+  "process_graph": {
+    "bounds": {
+      "process_id": "load_features",
+      "arguments": {
+        "id": {"from_parameter": "boundaries"}
+      }
+    },
+    "rainfall": {
+      "process_id": "aggregate_by_features",
+      "arguments": {
+        "dataset_id": "era5land_precipitation_monthly",
+        "temporal_extent": {"from_parameter": "temporal_extent"},
+        "geometries": {"from_node": "bounds"},
+        "method": "mean"
+      }
+    },
+    "mean_temperature": {
+      "process_id": "aggregate_by_features",
+      "arguments": {
+        "dataset_id": "era5land_temperature_monthly",
+        "temporal_extent": {"from_parameter": "temporal_extent"},
+        "geometries": {"from_node": "bounds"},
+        "method": "mean"
+      }
+    },
+    "mean_relative_humidity": {
+      "process_id": "aggregate_by_features",
+      "arguments": {
+        "dataset_id": "era5land_relative_humidity_monthly",
+        "temporal_extent": {"from_parameter": "temporal_extent"},
+        "geometries": {"from_node": "bounds"},
+        "method": "mean"
+      }
+    },
+    "population_year": {
+      "process_id": "aggregate_by_features",
+      "arguments": {
+        "dataset_id": "worldpop_population_global2_100m",
+        "temporal_extent": {"from_parameter": "population_extent"},
+        "geometries": {"from_node": "bounds"},
+        "method": "sum"
+      }
+    },
+    "population": {
+      "process_id": "resample_cube_temporal",
+      "arguments": {
+        "data": {"from_node": "population_year"},
+        "target": {"from_node": "rainfall"}
+      }
+    },
+    "disease_cases": {
+      "process_id": "load_table",
+      "arguments": {
+        "id": "opendengue_admin1",
+        "value": "dengue_total",
+        "like": {"from_node": "rainfall"}
+      }
+    },
+    "merge": {
+      "process_id": "merge_cubes_list",
+      "arguments": {
+        "cubes": [
+          {"from_node": "rainfall"},
+          {"from_node": "mean_temperature"},
+          {"from_node": "mean_relative_humidity"},
+          {"from_node": "population"},
+          {"from_node": "disease_cases"}
+        ]
+      }
+    },
+    "save": {
+      "process_id": "save_result",
+      "arguments": {
+        "data": {"from_node": "merge"},
+        "format": "CHAPCSV",
+        "options": {
+          "location_field": "feature_id",
+          "period_type": "month",
+          "cube_labels": {
+            "tp": "rainfall",
+            "t2m": "mean_temperature",
+            "rh": "mean_relative_humidity",
+            "pop_total": "population",
+            "dengue_total": "disease_cases"
+          }
+        }
+      },
+      "result": true
+    }
+  }
+}
