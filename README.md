@@ -19,8 +19,10 @@ plugins/                    # shared by every instance; add rasters/, processes/
 instances/
   <iso3>/                   # e.g. lao
     geoservice.yaml         # id, extent (bbox + country_code), data_dir, plugins_dir
-    datasets.yaml           # what scripts/ingest.py puts into it
+    datasets.yaml           # its datasets and Chap CSV, for scripts/apply.py
     data/                   # this instance's stores (gitignored)
+    exports/                # its Chap CSV, boundaries and provenance (gitignored)
+scripts/apply.py            # brings an instance to its datasets.yaml over the HTTP API
 ```
 
 Datasets come from three places, later ones overriding earlier ones on the same id: Open Geo
@@ -57,6 +59,23 @@ GEOSERVICE_CONFIG=instances/lao/geoservice.yaml \
 | `vnm` | 8013 |
 
 Instances are writable, so bind them to `127.0.0.1` only.
+
+## Applying an instance
+
+`scripts/apply.py` reads `instances/<iso3>/datasets.yaml` and drives the instance's server over
+its HTTP API only: it ingests what the server does not hold yet, creates derived datasets the
+first time, then exports the Chap CSV to `instances/<iso3>/exports/`.
+
+```powershell
+uv run python scripts/apply.py lao --plan                         # what would run; changes nothing
+uv run python scripts/apply.py lao                                # starts its own server on a free port
+uv run python scripts/apply.py lao --url http://127.0.0.1:8011    # or uses a running one
+uv run python scripts/apply.py --all --skip-chap                  # every instance, datasets only
+uv run python scripts/apply.py lao --only chap                    # just the Chap CSV
+```
+
+Applying twice does nothing the second time. A crashed or interrupted run is resumed by running
+it again: the server keeps what it stored and fetches only what is missing.
 
 ## Adding a country
 

@@ -1,8 +1,8 @@
 # Datasets derived on the instance from another dataset at a finer period, so every dataset the
 # Chap CSV combines exists at the CSV's period. Each is produced by the aggregate_to_period
 # workflow (plugins/workflows/) and kept current by its recipe: when the input dataset updates,
-# Open Geo Service runs the workflow again over the input's coverage. scripts/ingest.py creates
-# it the first time, from the instance's datasets.yaml `derived:` list.
+# Open Geo Service runs the workflow again over the input's coverage. scripts/apply.py creates
+# it the first time, from the instance's datasets.yaml `derived:` list: the server creates none by itself.
 
 - id: era5land_relative_humidity_monthly
   name: 2m relative humidity, monthly (ERA5-Land)
