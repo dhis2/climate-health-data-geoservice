@@ -79,6 +79,10 @@ Each disease's Chap CSV is defined once, as the workflow `plugins/workflows/chap
 by listing the disease in its `datasets.yaml` (`chap: {dengue: {}}`), and gets
 `exports/chap_dengue_<ISO3>_admin1_monthly.csv` with its boundaries and provenance.
 
+`scripts/apply_min.py lao http://127.0.0.1:8011` does the same against a running server in
+about 80 lines, without the plan, flags, provenance or crash handling: the smallest example of
+setting up an instance through its API.
+
 Applying twice does nothing the second time. A crashed or interrupted run is resumed by running
 it again: the server keeps what it stored and fetches only what is missing.
 
