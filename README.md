@@ -62,29 +62,23 @@ Instances are writable, so bind them to `127.0.0.1` only.
 
 ## Applying an instance
 
-`scripts/apply.py` reads `instances/<iso3>/datasets.yaml` and drives the instance's server over
-its HTTP API only: it ingests what the server does not hold yet, creates derived datasets the
-first time, then exports the Chap CSV to `instances/<iso3>/exports/`.
+`scripts/apply.py` (about 80 lines) sets up an instance from its `datasets.yaml` through the
+running server's HTTP API only. It ingests every dataset the server does not have yet, creates
+derived datasets from their recipes, then runs each disease's workflow and saves its CSV to
+`instances/<iso3>/exports/`.
 
 ```powershell
-uv run python scripts/apply.py lao --plan                         # what would run; changes nothing
-uv run python scripts/apply.py lao                                # starts its own server on a free port
-uv run python scripts/apply.py lao --url http://127.0.0.1:8011    # or uses a running one
-uv run python scripts/apply.py --all --skip-chap                  # every instance, datasets only
-uv run python scripts/apply.py lao --only chap                    # just the Chap CSVs
+uv run python scripts/apply.py lao http://127.0.0.1:8011
 ```
 
 Each disease's Chap CSV is defined once, as the workflow `plugins/workflows/chap_<disease>.json`
 (e.g. `chap_dengue`), which picks that disease's covariates and saves the CSV. A country makes it
 by listing the disease in its `datasets.yaml` (`chap: {dengue: {}}`), and gets
-`exports/chap_dengue_<ISO3>_admin1_monthly.csv` with its boundaries and provenance.
+`exports/chap_dengue_<ISO3>_admin1_monthly.csv`.
 
-`scripts/apply_min.py lao http://127.0.0.1:8011` does the same against a running server in
-about 80 lines, without the plan, flags, provenance or crash handling: the smallest example of
-setting up an instance through its API.
-
-Applying twice does nothing the second time. A crashed or interrupted run is resumed by running
-it again: the server keeps what it stored and fetches only what is missing.
+Datasets the server already has are skipped, so applying twice only re-exports the CSVs. The
+script stops at the first error; if the server crashed, restart it and run the script again: the
+server finishes its interrupted job and keeps what it stored.
 
 ## Adding a country
 
