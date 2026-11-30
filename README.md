@@ -4,89 +4,50 @@
 climate and health datasets published in
 [dhis2/climate-health-data](https://github.com/dhis2/climate-health-data).
 
-One repo, one instance per country (`instances/lao/`). An instance holds that country's climate
-data, boundaries and every disease table, so climate data is stored once however many diseases
-use it. Each instance has its own config and data, and all of them share one set of plugins and
-one locked Open Geo Service version.
+## How it works
 
-## Layout
+Contains Open Geo Service config for every country that we want to publish data for (e.g. `instances/lao/`). 
 
-```
-pyproject.toml, uv.lock     # open-geo-service + open-geo-service-plugins, locked
-.env                        # credentials only, shared by all instances (copy .env.example)
-plugins/                    # shared by every instance; add rasters/, processes/, workflows/ when needed
-  vectors/                  #   vector templates (.yaml) + feature providers (.py)
-instances/
-  <iso3>/                   # e.g. lao
-    geoservice.yaml         # id, extent (bbox + country_code), data_dir, plugins_dir
-    datasets.yaml           # its datasets and diseases, for scripts/apply.py
-    data/                   # this instance's stores (gitignored)
-    exports/                # its Chap CSV, boundaries and provenance (gitignored)
-scripts/apply.py            # brings an instance to its datasets.yaml over the HTTP API
-```
+The repo has to be cloned locally, which then allows you to run each country instance locally. 
 
-Datasets come from three places, later ones overriding earlier ones on the same id: Open Geo
-Service's built-ins, the installed
-[open-geo-service-plugins](https://github.com/dhis2-chap/open-geo-service-plugins), then
-`plugins/` here.
+Running `apply.py` to one of these instances, will then:
 
-## Setup
+- Ensure that all the datasets defined in `instances/<country>/datasets.yaml` are ingested into the instance, including one or more disease tables.
+- Run disease-specific workflows (e.g. `plugins/workflows/chap_dengue.json`) which export the final 
+CSV files into `instances/<country>/exports/`. 
 
-```powershell
-uv sync
-Copy-Item .env.example .env    # then fill in credentials
-```
+These CSV files then have to be uploaded to [dhis2/climate-health-data](https://github.com/dhis2/climate-health-data).
 
-## Running an instance
+In a future version, the last manual step of uploading CSV files could potentially be automated with a pipeline export directly into the Github repo. 
 
-`GEOSERVICE_CONFIG` picks the instance. Open Geo Service reads the config once per process,
-so each instance is its own server, and several can run side by side on different ports.
+## Step-by-step instructions
 
-```powershell
-$env:GEOSERVICE_CONFIG = "instances/lao/geoservice.yaml"
-uv run uvicorn open_geo_service.main:app --host 127.0.0.1 --port 8011
-```
+1. Clone the repo locally
+2. `uv sync` to set up the local environment
+3. Ensure you have the necessary credentials in .env, see `env.example`
+4. Start up one of the country geo services
+   1. `GEOSERVICE_CONFIG=instances/lao/geoservice.yaml uv run uvicorn open_geo_service.main:app --host 127.0.0.1 --port 8011`
+5. Run `uv run python scripts/apply.py lao http://127.0.0.1:8011` to quickly ingest the defined country datasets for the server without having to do it manually (using the official geoservice endpoints). Some details:
+   1. Which climate raster data to ingest is defined in the `rasters` part of `instances/<CountryCode>/datasets.yaml`, which is unique to each country and can be customized.
+   2. For disease data, the `tables` part of the yaml decides which disease datasets to ingest into geoservice as a table dataset, and each must be defined as a custom table plugin. The current setup uses a plugin for Open Dengue in `plugins/tables/opendengue.py`, but each instance can reference more than one disease table plugins (e.g. one for dengue and one for malaria).
+   3. Boundary data is ingested from the `vectors` part of the yaml, and must be the same boundaries used to ingest the disease data. It's the disease table plugin's responsibility to align the disease data with the boundary dataset that is imported here.
+   4. The output CSV export is defined in the `chap` part of the yaml, referencing one or more export workflows to be run (e.g. `/plugins/workflows/chap_dengue.json`), and saves the CSVs locally into `instances/<CountryCode>/exports/<filename.csv>`.
+   5. Rerunning `apply.py` will skip any datasets that have already been ingested and only rerun the CSV output workflow.
+6. You can go to the country instance URL to browse the data that exists there, to check the true source of the data that went into creating the CSVs.
 
-```bash
-GEOSERVICE_CONFIG=instances/lao/geoservice.yaml \
-  uv run uvicorn open_geo_service.main:app --host 127.0.0.1 --port 8011
-```
+## Plugins
 
-| Instance | Port |
-| --- | --- |
-| `lao` | 8011 |
-| `tha` | 8012 |
-| `vnm` | 8013 |
-
-Instances are writable, so bind them to `127.0.0.1` only.
-
-## Applying an instance
-
-`scripts/apply.py` (about 80 lines) sets up an instance from its `datasets.yaml` through the
-running server's HTTP API only. It ingests every dataset the server does not have yet, creates
-derived datasets from their recipes, then runs each disease's workflow and saves its CSV to
-`instances/<iso3>/exports/`.
-
-```powershell
-uv run python scripts/apply.py lao http://127.0.0.1:8011
-```
-
-Each disease's Chap CSV is defined once, as the workflow `plugins/workflows/chap_<disease>.json`
-(e.g. `chap_dengue`), which picks that disease's covariates and saves the CSV. A country makes it
-by listing the disease in its `datasets.yaml` (`chap: {dengue: {}}`), and gets
-`exports/chap_dengue_<ISO3>_admin1_monthly.csv`.
-
-Datasets the server already has are skipped, so applying twice only re-exports the CSVs. The
-script stops at the first error; if the server crashed, restart it and run the script again: the
-server finishes its interrupted job and keeps what it stored.
+Datasets come from three places, later ones overriding earlier ones on the same id:
+- First the Open Geo
+Service's built-ins
+- Then the installed
+[open-geo-service-plugins](https://github.com/dhis2-chap/open-geo-service-plugins)
+- Then the `plugins/` folder from this repo. 
+  - This is where you should put any custom disease `table` plugins, `vector` boundary plugins, or disease output `workflow` plugins. 
 
 ## Adding a country
 
-Copy an existing `instances/<iso3>/` folder, then set `id` (`<iso3>`), `name`,
-`extent.bbox` and `extent.country_code`, and give it the next free port.
-
-## Upgrading Open Geo Service
-
-```powershell
-uv lock --upgrade; uv sync
-```
+- Copy an existing `instances/<iso3>/` folder (without the `data` folder)
+- In `geoservice.yaml`: set `id` (`<iso3>`), `name`,
+`extent.bbox` and `extent.country_code`.
+- Customize `datasets.yaml` to whichever climate and disease data you want for that country, as outlined in the Step-by-step guide above. 
